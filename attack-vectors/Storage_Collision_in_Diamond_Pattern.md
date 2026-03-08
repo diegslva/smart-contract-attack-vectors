@@ -1,107 +1,87 @@
 # Storage Collision in Diamond Pattern (EIP-2535)
 
-The Diamond pattern (EIP-2535) enables a single proxy contract to delegate calls to multiple implementation contracts (called "facets"). Each facet provides a subset of the diamond's functionality. Because all facets share the same storage space (the diamond's storage), improper storage layout management between facets can lead to storage collisions -- where two facets inadvertently read or write to the same storage slot, corrupting each other's data.
+The Diamond Pattern (EIP-2535) enables a single proxy contract (the "diamond") to delegate calls to multiple implementation contracts ("facets"). Each facet provides a set of functions, and the diamond routes calls to the appropriate facet based on the function selector. Because all facets share the diamond's storage space via `delegatecall`, storage collisions between facets are a critical vulnerability. If two facets inadvertently use the same storage slot for different variables, they will overwrite each other's data, leading to corruption, privilege escalation, or fund loss.
 
-This vulnerability is more subtle than proxy storage collision (covered separately) because:
-- There are *multiple* implementation contracts sharing storage, not just one.
-- Adding or upgrading a single facet can break others.
-- The diamond may have many facets written by different authors or teams.
-- Standard Solidity storage layout tools are designed for single-contract inheritance, not multi-facet diamonds.
+Unlike simpler proxy patterns (where there is one implementation contract), the diamond pattern multiplies the collision surface because many independent facets -- potentially written by different developers -- all share the same storage layout.
 
 ## Example
 
-### Vulnerable: Two Facets With Colliding Storage
+### Vulnerable: Facets With Colliding Storage
 
 ```solidity
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-/// @notice Diamond proxy that delegates to different facets based on function selector.
-contract DiamondProxy {
-    // Maps function selectors to facet addresses
-    mapping(bytes4 => address) public facets;
-
-    fallback() external payable {
-        address facet = facets[msg.sig];
-        require(facet != address(0), "Function not found");
-
-        assembly {
-            calldatacopy(0, 0, calldatasize())
-            let result := delegatecall(gas(), facet, 0, calldatasize(), 0, 0)
-            returndatacopy(0, 0, returndatasize())
-            switch result
-            case 0 { revert(0, returndatasize()) }
-            default { return(0, returndatasize()) }
-        }
-    }
-}
-
-/// @notice Facet A -- manages user balances.
-/// Uses standard Solidity storage layout starting at slot 0.
+/// @notice Facet A: manages user balances
+/// Uses default storage layout starting at slot 0
 contract VulnerableFacetA {
-    // Slot 0: totalUsers
-    uint256 public totalUsers;
-    // Slot 1: admin
+    // Slot 0: admin address
     address public admin;
-    // Slot 2: mapping base slot for balances
+    // Slot 1: totalDeposits
+    uint256 public totalDeposits;
+    // Slot 2: mapping base for balances
     mapping(address => uint256) public balances;
 
     function deposit() external payable {
-        if (balances[msg.sender] == 0) totalUsers++;
         balances[msg.sender] += msg.value;
+        totalDeposits += msg.value;
     }
 
-    function getBalance(address user) external view returns (uint256) {
-        return balances[user];
+    function withdraw(uint256 amount) external {
+        require(balances[msg.sender] >= amount, "Insufficient");
+        balances[msg.sender] -= amount;
+        totalDeposits -= amount;
+        (bool sent, ) = msg.sender.call{value: amount}("");
+        require(sent, "Failed");
     }
 }
 
-/// @notice Facet B -- manages governance.
-/// COLLISION: Also starts storage at slot 0, overlapping with FacetA!
+/// @notice Facet B: manages governance
+/// VULNERABLE: Also uses default storage layout starting at slot 0,
+/// COLLIDING with Facet A's storage!
 contract VulnerableFacetB {
-    // Slot 0: proposalCount -- COLLIDES with FacetA's totalUsers!
+    // Slot 0: owner -- COLLIDES with Facet A's admin!
+    address public owner;
+    // Slot 1: proposalCount -- COLLIDES with Facet A's totalDeposits!
     uint256 public proposalCount;
-    // Slot 1: governor -- COLLIDES with FacetA's admin!
-    address public governor;
-    // Slot 2: mapping base slot -- COLLIDES with FacetA's balances!
-    mapping(uint256 => string) public proposals;
+    // Slot 2: mapping base for votes -- COLLIDES with Facet A's balances!
+    mapping(uint256 => uint256) public votes;
 
-    function createProposal(string calldata description) external {
-        // Writing to proposalCount also overwrites totalUsers in FacetA!
-        proposals[proposalCount] = description;
+    function setOwner(address newOwner) external {
+        require(msg.sender == owner, "Not owner");
+        // This writes to slot 0 -- overwrites Facet A's admin!
+        owner = newOwner;
+    }
+
+    function createProposal() external {
+        // This increments slot 1 -- corrupts Facet A's totalDeposits!
         proposalCount++;
     }
-
-    function setGovernor(address _governor) external {
-        // Writing to governor also overwrites admin in FacetA!
-        governor = _governor;
-    }
 }
 ```
 
-**What happens:**
-- When `FacetB.createProposal()` increments `proposalCount`, it also corrupts `FacetA.totalUsers` (same slot 0).
-- When `FacetB.setGovernor()` writes to slot 1, it overwrites `FacetA.admin`.
-- The `proposals` mapping in FacetB and `balances` mapping in FacetA share the same base slot, leading to unpredictable data corruption.
+When the diamond delegates calls to these facets:
+1. `FacetB.createProposal()` increments `proposalCount` at slot 1, which is the same slot as `FacetA.totalDeposits`. This corrupts the deposit accounting.
+2. `FacetB.setOwner()` writes to slot 0, overwriting `FacetA.admin`.
+3. The `votes` mapping and `balances` mapping share the same base slot, potentially causing unpredictable data corruption.
 
-### Secure: Diamond Storage Pattern
+### Secure: Diamond Storage Pattern (AppStorage or Namespaced Storage)
 
 ```solidity
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-/// @notice The Diamond Storage pattern: each facet namespaces its storage
-/// using a unique struct stored at a deterministic, non-colliding slot
-/// derived from a hash. This is the standard approach recommended by EIP-2535.
+/// @notice Diamond Storage pattern: each facet uses a unique, deterministic
+/// storage slot derived from a namespace string. This guarantees no collisions
+/// between facets.
 
-/// @notice Library for FacetA's storage
-library FacetAStorage {
-    // Unique hash ensures this won't collide with any other facet's storage
-    bytes32 constant STORAGE_POSITION = keccak256("diamond.facetA.storage");
+/// Facet A's storage, namespaced to a unique slot
+library BalanceStorage {
+    bytes32 constant STORAGE_POSITION = keccak256("diamond.storage.balance");
 
     struct Layout {
-        uint256 totalUsers;
         address admin;
+        uint256 totalDeposits;
         mapping(address => uint256) balances;
     }
 
@@ -113,15 +93,14 @@ library FacetAStorage {
     }
 }
 
-/// @notice Library for FacetB's storage
-library FacetBStorage {
-    // Different hash = different storage region, guaranteed no collision
-    bytes32 constant STORAGE_POSITION = keccak256("diamond.facetB.storage");
+/// Facet B's storage, namespaced to a DIFFERENT unique slot
+library GovernanceStorage {
+    bytes32 constant STORAGE_POSITION = keccak256("diamond.storage.governance");
 
     struct Layout {
+        address owner;
         uint256 proposalCount;
-        address governor;
-        mapping(uint256 => string) proposals;
+        mapping(uint256 => uint256) votes;
     }
 
     function layout() internal pure returns (Layout storage l) {
@@ -132,143 +111,194 @@ library FacetBStorage {
     }
 }
 
-/// @notice FacetA using namespaced storage -- safe from collisions
+/// @notice Secure Facet A using namespaced storage
 contract SecureFacetA {
     function deposit() external payable {
-        FacetAStorage.Layout storage s = FacetAStorage.layout();
-        if (s.balances[msg.sender] == 0) s.totalUsers++;
+        BalanceStorage.Layout storage s = BalanceStorage.layout();
         s.balances[msg.sender] += msg.value;
+        s.totalDeposits += msg.value;
+    }
+
+    function withdraw(uint256 amount) external {
+        BalanceStorage.Layout storage s = BalanceStorage.layout();
+        require(s.balances[msg.sender] >= amount, "Insufficient");
+        s.balances[msg.sender] -= amount;
+        s.totalDeposits -= amount;
+        (bool sent, ) = msg.sender.call{value: amount}("");
+        require(sent, "Failed");
     }
 
     function getBalance(address user) external view returns (uint256) {
-        return FacetAStorage.layout().balances[user];
-    }
-
-    function getTotalUsers() external view returns (uint256) {
-        return FacetAStorage.layout().totalUsers;
+        return BalanceStorage.layout().balances[user];
     }
 }
 
-/// @notice FacetB using namespaced storage -- safe from collisions
+/// @notice Secure Facet B using different namespaced storage
 contract SecureFacetB {
-    function createProposal(string calldata description) external {
-        FacetBStorage.Layout storage s = FacetBStorage.layout();
-        s.proposals[s.proposalCount] = description;
+    function setOwner(address newOwner) external {
+        GovernanceStorage.Layout storage s = GovernanceStorage.layout();
+        require(msg.sender == s.owner, "Not owner");
+        s.owner = newOwner;
+    }
+
+    function createProposal() external {
+        GovernanceStorage.Layout storage s = GovernanceStorage.layout();
         s.proposalCount++;
     }
 
-    function setGovernor(address _governor) external {
-        FacetBStorage.layout().governor = _governor;
-    }
-
-    function getProposalCount() external view returns (uint256) {
-        return FacetBStorage.layout().proposalCount;
+    function getOwner() external view returns (address) {
+        return GovernanceStorage.layout().owner;
     }
 }
 ```
 
-### AppStorage Pattern (Alternative)
+### Alternative Secure Pattern: AppStorage (Single Shared Struct)
 
 ```solidity
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-/// @notice The AppStorage pattern: a single shared struct that ALL facets use.
-/// This ensures a unified storage layout, but requires coordination when
-/// adding new fields.
+/// @notice AppStorage pattern: all facets share a single well-defined struct.
+/// This is simpler but requires coordination -- all facets must agree on the struct layout.
+/// New fields must ONLY be appended to the end (never inserted or reordered).
+
 struct AppStorage {
-    // FacetA fields
-    uint256 totalUsers;
+    // Balance facet fields
     address admin;
+    uint256 totalDeposits;
     mapping(address => uint256) balances;
 
-    // FacetB fields
+    // Governance facet fields (appended after balance fields)
+    address governanceOwner;
     uint256 proposalCount;
-    address governor;
-    mapping(uint256 => string) proposals;
+    mapping(uint256 => uint256) votes;
 
-    // IMPORTANT: New fields must ONLY be added at the END of this struct.
-    // Never remove or reorder existing fields.
-    // Never insert fields in the middle.
+    // New fields MUST go here at the end
 }
 
-contract FacetAWithAppStorage {
+/// @notice Facet using AppStorage -- storage is explicit and shared
+contract AppStorageFacetA {
     AppStorage internal s;
 
     function deposit() external payable {
-        if (s.balances[msg.sender] == 0) s.totalUsers++;
         s.balances[msg.sender] += msg.value;
+        s.totalDeposits += msg.value;
+    }
+
+    function withdraw(uint256 amount) external {
+        require(s.balances[msg.sender] >= amount, "Insufficient");
+        s.balances[msg.sender] -= amount;
+        s.totalDeposits -= amount;
+        (bool sent, ) = msg.sender.call{value: amount}("");
+        require(sent, "Failed");
     }
 }
 
-contract FacetBWithAppStorage {
+contract AppStorageFacetB {
     AppStorage internal s;
 
-    function createProposal(string calldata description) external {
-        s.proposals[s.proposalCount] = description;
+    function setOwner(address newOwner) external {
+        require(msg.sender == s.governanceOwner, "Not owner");
+        s.governanceOwner = newOwner;
+    }
+
+    function createProposal() external {
         s.proposalCount++;
     }
 }
 ```
 
-### Secure: Using Solidity 0.8.20+ Namespace Feature
+### Vulnerable: Facet Upgrade With Storage Layout Change
 
 ```solidity
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-/// @notice Solidity 0.8.20 introduced user-defined storage layout via
-/// the `using ... for ...` pattern, and the community is exploring
-/// native namespace support. The ERC-7201 standard formalizes namespaced storage.
+/// @notice DANGEROUS: Upgrading a facet and changing the storage layout.
+/// Even with namespaced storage, changing the struct layout between versions
+/// corrupts existing data.
 
-/// @notice ERC-7201 compliant storage location calculation
-/// Formula: keccak256(abi.encode(uint256(keccak256("namespace.id")) - 1)) & ~bytes32(uint256(0xff))
-library ERC7201Storage {
-    // ERC-7201 formula for "example.facetA"
-    bytes32 constant FACET_A_SLOT =
-        keccak256(abi.encode(uint256(keccak256("example.facetA")) - 1));
+library TokenStorageV1 {
+    bytes32 constant POSITION = keccak256("diamond.storage.token.v1");
 
-    struct FacetAData {
-        uint256 totalUsers;
-        address admin;
-        mapping(address => uint256) balances;
+    struct Layout {
+        string name;       // slot N
+        string symbol;     // slot N+1
+        uint8 decimals;    // slot N+2
+        uint256 totalSupply; // slot N+3
+        mapping(address => uint256) balanceOf;
     }
 
-    function facetAStorage() internal pure returns (FacetAData storage data) {
-        bytes32 slot = FACET_A_SLOT;
-        assembly {
-            data.slot := slot
-        }
+    function layout() internal pure returns (Layout storage l) {
+        bytes32 pos = POSITION;
+        assembly { l.slot := pos }
+    }
+}
+
+/// @notice WRONG: Inserting a field in the middle shifts all subsequent slots
+library TokenStorageV2Bad {
+    bytes32 constant POSITION = keccak256("diamond.storage.token.v1"); // Same slot!
+
+    struct Layout {
+        string name;
+        string symbol;
+        bool paused;        // NEW FIELD INSERTED -- shifts decimals and everything after!
+        uint8 decimals;     // Was at slot N+2, now at N+3 -- COLLISION with totalSupply!
+        uint256 totalSupply;
+        mapping(address => uint256) balanceOf;
+    }
+
+    function layout() internal pure returns (Layout storage l) {
+        bytes32 pos = POSITION;
+        assembly { l.slot := pos }
+    }
+}
+
+/// @notice CORRECT: Only append new fields at the end
+library TokenStorageV2Good {
+    bytes32 constant POSITION = keccak256("diamond.storage.token.v1");
+
+    struct Layout {
+        string name;
+        string symbol;
+        uint8 decimals;
+        uint256 totalSupply;
+        mapping(address => uint256) balanceOf;
+        // V2 additions -- appended at the end, no shift
+        bool paused;
+        address pauseAuthority;
+    }
+
+    function layout() internal pure returns (Layout storage l) {
+        bytes32 pos = POSITION;
+        assembly { l.slot := pos }
     }
 }
 ```
 
 ## Preventative Techniques
 
-1. **Diamond Storage pattern (recommended)**: Each facet stores its data in a struct located at a hash-derived storage slot (`keccak256("unique.namespace.string")`). This guarantees non-collision between facets.
+1. **Use Diamond Storage (namespaced storage)**: Each facet should store its state in a struct located at a unique storage slot derived from `keccak256("unique.namespace.string")`. This guarantees facets cannot collide.
 
-2. **AppStorage pattern**: Use a single shared `AppStorage` struct that all facets reference. This requires all teams to coordinate on the struct, but eliminates the possibility of independent facets colliding. New fields must always be appended at the end.
+2. **AppStorage with strict append-only rules**: If using a shared AppStorage struct, enforce that new fields are only ever appended at the end. Never insert, reorder, or remove fields.
 
-3. **ERC-7201 namespaced storage**: The emerging ERC-7201 standard formalizes the namespaced storage approach, providing a canonical formula for computing storage locations and tooling support for collision detection.
+3. **Storage layout testing**: Write tests that verify storage slot assignments have not changed between upgrades. Tools like `hardhat-storage-layout` or `foundry`'s storage inspection can automate this.
 
-4. **Storage layout tooling**: Use tools like `hardhat-storage-layout`, `foundry`'s storage inspector, or `slither`'s storage analysis to verify that no two facets write to overlapping storage slots.
+4. **Facet isolation**: Minimize shared state between facets. If two facets need to communicate, use explicit getter functions rather than sharing storage directly.
 
-5. **Never use default Solidity storage layout in facets**: Facets should never declare state variables directly at the contract level using standard Solidity layout (slot 0, 1, 2, ...), as every facet would start at the same slots.
+5. **Code review and tooling**: Use static analysis tools that detect storage collisions. The `diamond-1-hardhat` reference implementation includes storage collision tests.
 
-6. **Append-only storage upgrades**: When upgrading facets, never remove or reorder fields in storage structs. Only append new fields at the end. Violating this principle corrupts all subsequent slots.
-
-7. **Comprehensive testing**: Write tests that exercise multiple facets in sequence and verify that state changes in one facet do not affect another facet's data.
+6. **Storage gap pattern for upgradeability**: If using AppStorage, include a `uint256[50] __gap` at the end of structs to reserve space for future fields without shifting layouts.
 
 ## Real-World Context
 
-- **EIP-2535 Diamonds**: The Diamond standard was authored by Nick Mudge and has been adopted by several protocols. Storage collision is the most commonly cited risk in Diamond audits.
-- **Multiple audit reports** from firms like Consensys Diligence, Trail of Bits, and OpenZeppelin have flagged storage collision risks in Diamond implementations.
-- **ERC-7201**: Proposed in 2023 to standardize namespaced storage across all proxy patterns, not just Diamonds. Gaining adoption in OpenZeppelin Contracts v5.
+- **EIP-2535 Diamond Standard**: Proposed by Nick Mudge, the diamond pattern is used by protocols like Aavegotchi, BarnBridge, and others. Storage management is consistently cited as the primary risk area in diamond audits.
+- **Aavegotchi**: Uses the diamond pattern extensively. Their audit reports highlight storage layout verification as a critical audit item.
+- **Multiple audit findings (2022-2024)**: Trail of Bits, OpenZeppelin, and Consensys Diligence have all flagged storage collision risks in diamond pattern implementations during client audits.
 
 #
 
 - [EIP-2535: Diamonds, Multi-Facet Proxy](https://eips.ethereum.org/EIPS/eip-2535)
-- [ERC-7201: Namespaced Storage Layout](https://eips.ethereum.org/EIPS/eip-7201)
 - [Nick Mudge: Diamond Storage](https://dev.to/mudgen/how-diamond-storage-works-90e)
-- [OpenZeppelin: Proxy Storage Collision](https://docs.openzeppelin.com/upgrades-plugins/1.x/proxies#storage-collisions-between-implementation-versions)
-- [Louper: Diamond Inspector](https://louper.dev/)
+- [Diamond Reference Implementation](https://github.com/mudgen/diamond-1-hardhat)
+- [AppStorage Pattern](https://dev.to/mudgen/appstorage-pattern-for-state-variables-in-solidity-3lki)

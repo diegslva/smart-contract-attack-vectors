@@ -1,126 +1,109 @@
 # Cross-Contract Reentrancy
 
-Cross-contract reentrancy (also called cross-protocol or cross-function reentrancy via shared state) occurs when an attacker exploits shared mutable state between multiple contracts or protocols. Unlike classic single-contract reentrancy -- where the attacker re-enters the same function -- cross-contract reentrancy exploits the fact that Contract A's state update is incomplete when an external call transfers execution to the attacker, who then calls Contract B, which reads Contract A's stale (inconsistent) state.
+Cross-contract reentrancy (also called cross-function or cross-protocol reentrancy) occurs when an attacker exploits shared state between multiple contracts or functions during a reentrant call. Unlike classic single-function reentrancy where the attacker re-enters the same function, cross-contract reentrancy involves re-entering a *different* contract or function that reads or modifies the same state variables. Standard reentrancy guards on individual functions are insufficient because the guard on Contract A does not prevent re-entering Contract B, even though both contracts depend on the same underlying state.
 
-This is particularly insidious because:
-- Each individual contract may have proper reentrancy guards on its own functions.
-- The vulnerability exists in the *composition* of contracts, not in any single one.
-- Standard `nonReentrant` modifiers only protect the contract that uses them, not other contracts reading its state.
-- DeFi composability means protocols routinely read each other's state, creating implicit dependencies.
+This is especially prevalent in DeFi protocols where:
+- A lending protocol and a DEX share the same token balance accounting.
+- Multiple contracts within a protocol suite share storage (e.g., via a shared state contract or diamond proxy).
+- A callback during a token transfer allows interaction with a second protocol that prices assets based on the first protocol's (now inconsistent) state.
 
 ## Example
 
-### Vulnerable: Two Contracts Sharing State via a Common Token
+### Vulnerable: Two Contracts Sharing State
 
 ```solidity
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
-/// @notice A lending pool where users deposit ETH and receive pool tokens.
-/// Has a nonReentrant guard on withdraw -- but the vulnerability is in how
-/// OTHER contracts read its state during the withdraw's external call.
-contract LendingPool is ReentrancyGuard {
-    mapping(address => uint256) public deposits;
-    uint256 public totalDeposits;
-
-    IERC20 public poolToken; // represents shares in the pool
-
-    constructor(address _poolToken) {
-        poolToken = IERC20(_poolToken);
-    }
+/// @notice Shared state: tracks user balances used by both contracts
+contract SharedVault is ReentrancyGuard {
+    mapping(address => uint256) public balances;
+    uint256 public totalDeposited;
 
     function deposit() external payable nonReentrant {
-        deposits[msg.sender] += msg.value;
-        totalDeposits += msg.value;
-        // Mint pool tokens to depositor
-        // poolToken.mint(msg.sender, msg.value);
+        balances[msg.sender] += msg.value;
+        totalDeposited += msg.value;
     }
 
-    /// @notice Withdraw has a reentrancy guard, BUT:
-    /// 1. The deposits mapping is updated AFTER the ETH transfer
-    /// 2. During the ETH transfer, the attacker can call OTHER contracts
-    ///    that read this contract's deposits/totalDeposits (which are stale)
+    /// @notice Protected by reentrancyGuard, but the guard only prevents
+    /// re-entering THIS function. It does NOT prevent calling TokenSwap
+    /// during the callback.
     function withdraw(uint256 amount) external nonReentrant {
-        require(deposits[msg.sender] >= amount, "Insufficient");
+        require(balances[msg.sender] >= amount, "Insufficient");
 
         // External call BEFORE state update
         (bool sent, ) = msg.sender.call{value: amount}("");
-        require(sent, "Transfer failed");
+        require(sent, "Failed");
 
-        // State updated AFTER call -- any contract that read deposits[]
-        // during the callback saw stale values
-        deposits[msg.sender] -= amount;
-        totalDeposits -= amount;
+        // State updated AFTER the external call
+        balances[msg.sender] -= amount;
+        totalDeposited -= amount;
     }
 
-    /// @notice View function used by PriceOracle and other protocols
-    function getUserDeposit(address user) external view returns (uint256) {
-        return deposits[user];
-    }
-
-    function getTotalDeposits() external view returns (uint256) {
-        return totalDeposits;
+    /// @notice Used by TokenSwap to check user's collateral
+    function getBalance(address user) external view returns (uint256) {
+        return balances[user];
     }
 }
 
-/// @notice A separate contract that uses LendingPool's state to determine
-/// a user's borrowing power. Has its OWN reentrancy guard, but that doesn't
-/// help -- the stale data comes from LendingPool.
-contract BorrowingContract is ReentrancyGuard {
-    LendingPool public lendingPool;
-    IERC20 public borrowToken;
+/// @notice A separate contract that uses SharedVault balances as collateral.
+/// Has its OWN reentrancy guard, but it doesn't help because the attack
+/// enters from SharedVault's callback, not by re-entering TokenSwap itself.
+contract TokenSwap is ReentrancyGuard {
+    SharedVault public vault;
+    IERC20 public token;
+    uint256 public tokenPrice = 1 ether;
 
-    mapping(address => uint256) public borrowed;
-
-    constructor(address _pool, address _borrowToken) {
-        lendingPool = LendingPool(_pool);
-        borrowToken = IERC20(_borrowToken);
+    constructor(address _vault, address _token) {
+        vault = SharedVault(payable(_vault));
+        token = IERC20(_token);
     }
 
-    /// @notice Allows borrowing based on deposit in LendingPool.
-    /// VULNERABLE: During LendingPool.withdraw()'s external call,
-    /// getUserDeposit() returns the pre-withdrawal amount.
-    /// The attacker can borrow here using collateral they're in the process
-    /// of withdrawing.
-    function borrow(uint256 amount) external nonReentrant {
-        uint256 collateral = lendingPool.getUserDeposit(msg.sender);
-        uint256 maxBorrow = collateral / 2; // 50% LTV
+    /// @notice Allows users to borrow tokens using their vault balance as collateral.
+    /// VULNERABLE: Reads vault.getBalance() which is stale during vault.withdraw() callback.
+    function borrowAgainstCollateral(uint256 tokenAmount) external nonReentrant {
+        uint256 collateral = vault.getBalance(msg.sender);
+        uint256 requiredCollateral = tokenAmount * tokenPrice / 1e18;
+        require(collateral >= requiredCollateral, "Insufficient collateral");
 
-        require(borrowed[msg.sender] + amount <= maxBorrow, "Exceeds limit");
-        borrowed[msg.sender] += amount;
-        borrowToken.transfer(msg.sender, amount);
+        token.transfer(msg.sender, tokenAmount);
     }
 }
 
-/// @notice The attacker contract
+interface IERC20 {
+    function transfer(address, uint256) external returns (bool);
+}
+
+/// @notice Attacker exploits the gap between the external call in
+/// SharedVault.withdraw() and the balance update.
 contract CrossContractAttacker {
-    LendingPool public pool;
-    BorrowingContract public borrowing;
+    SharedVault public vault;
+    TokenSwap public swap;
+    bool public attacked;
 
-    constructor(address _pool, address _borrowing) {
-        pool = LendingPool(_pool);
-        borrowing = BorrowingContract(_borrowing);
+    constructor(address payable _vault, address _swap) {
+        vault = SharedVault(_vault);
+        swap = TokenSwap(_swap);
     }
 
     function attack() external payable {
-        // Step 1: Deposit ETH into the lending pool
-        pool.deposit{value: msg.value}();
+        // Step 1: Deposit into vault
+        vault.deposit{value: msg.value}();
 
         // Step 2: Withdraw -- triggers callback via ETH transfer
-        pool.withdraw(msg.value);
+        vault.withdraw(msg.value);
     }
 
     receive() external payable {
-        // Step 3: During the pool's withdraw (before state update),
-        // the pool still shows our full deposit balance.
-        // Borrow against the "phantom" collateral!
-        borrowing.borrow(msg.value / 2);
-
-        // Result: We got our ETH back AND borrowed tokens against
-        // collateral that no longer exists.
+        if (!attacked) {
+            attacked = true;
+            // Step 3: During the callback, vault balance is NOT yet updated.
+            // vault.getBalance(address(this)) still returns the pre-withdrawal amount.
+            // Borrow tokens using the "phantom" collateral.
+            swap.borrowAgainstCollateral(1000e18);
+        }
     }
 }
 ```
@@ -131,179 +114,180 @@ contract CrossContractAttacker {
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-/// @notice A DEX that swaps ERC-777 tokens.
-/// ERC-777 tokens have send/receive hooks that allow reentrant callbacks.
-contract VulnerableDEX is ReentrancyGuard {
-    mapping(address => mapping(address => uint256)) public balances;
+/// @notice A lending protocol that accepts ERC-777 tokens as collateral.
+/// ERC-777 tokens call tokensReceived() on the recipient, enabling reentrancy.
+contract VulnerableLending {
+    mapping(address => uint256) public collateral;
+    mapping(address => uint256) public debt;
 
-    /// @notice Swap tokenA for tokenB.
-    /// The reentrancy guard prevents re-entering this function,
-    /// but the ERC-777 hook allows calling OTHER protocols.
-    function swap(
-        address tokenA,
-        address tokenB,
-        uint256 amountA
-    ) external nonReentrant {
-        uint256 amountB = getPrice(tokenA, tokenB, amountA);
-
-        // Transfer tokenA FROM user (ERC-777 tokensToSend hook fires)
-        IERC20(tokenA).transferFrom(msg.sender, address(this), amountA);
-
-        // Transfer tokenB TO user (ERC-777 tokensReceived hook fires)
-        // During this hook, the DEX state is inconsistent:
-        // tokenA received but internal accounting not yet updated
-        IERC20(tokenB).transfer(msg.sender, amountB);
-
-        // Update internal balances AFTER transfers
-        balances[address(this)][tokenA] += amountA;
-        balances[address(this)][tokenB] -= amountB;
+    /// @notice Deposit collateral
+    function depositCollateral(address token, uint256 amount) external {
+        IERC777(token).operatorSend(msg.sender, address(this), amount, "", "");
+        collateral[msg.sender] += amount;
     }
 
-    function getPrice(address, address, uint256 amountA) public view returns (uint256) {
-        return amountA; // simplified 1:1
+    /// @notice Withdraw collateral -- checks debt ratio
+    function withdrawCollateral(address token, uint256 amount) external {
+        require(collateral[msg.sender] - amount >= debt[msg.sender] * 15 / 10, "Undercollateralized");
+
+        collateral[msg.sender] -= amount;
+        // ERC-777 send triggers tokensReceived() on recipient
+        // If recipient is a contract, it can re-enter ANOTHER protocol function
+        IERC777(token).send(msg.sender, amount, "");
     }
+
+    /// @notice Borrow against collateral
+    function borrow(uint256 amount) external {
+        require(collateral[msg.sender] >= (debt[msg.sender] + amount) * 15 / 10, "Undercollateralized");
+        debt[msg.sender] += amount;
+        // transfer borrowed tokens...
+    }
+}
+
+interface IERC777 {
+    function operatorSend(address, address, uint256, bytes calldata, bytes calldata) external;
+    function send(address, uint256, bytes calldata) external;
 }
 ```
 
-### Secure: Global Lock Pattern and Checks-Effects-Interactions
+### Secure: Global Reentrancy Lock Across Contracts
 
 ```solidity
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
-
-/// @notice Approach 1: Shared global reentrancy lock across cooperating contracts.
-/// Both the LendingPool and BorrowingContract check the same lock.
-contract GlobalLock {
-    bool public locked;
+/// @notice A shared reentrancy lock that multiple contracts reference.
+/// This prevents cross-contract reentrancy by using a single lock for the
+/// entire protocol, not just individual functions.
+contract GlobalReentrancyLock {
+    uint256 private constant _NOT_ENTERED = 1;
+    uint256 private constant _ENTERED = 2;
+    uint256 private _status = _NOT_ENTERED;
 
     modifier globalNonReentrant() {
-        require(!locked, "Globally locked");
-        locked = true;
+        require(_status != _ENTERED, "Global: reentrant call");
+        _status = _ENTERED;
         _;
-        locked = false;
+        _status = _NOT_ENTERED;
     }
 
     function isLocked() external view returns (bool) {
-        return locked;
+        return _status == _ENTERED;
     }
 }
 
-contract SecureLendingPool {
-    GlobalLock public globalLock;
-    mapping(address => uint256) public deposits;
-    uint256 public totalDeposits;
+/// @notice SecureVault using a global reentrancy lock
+contract SecureVault {
+    GlobalReentrancyLock public lock;
+    mapping(address => uint256) public balances;
+    uint256 public totalDeposited;
 
     constructor(address _lock) {
-        globalLock = GlobalLock(_lock);
+        lock = GlobalReentrancyLock(_lock);
     }
 
     function deposit() external payable {
-        // Use global lock
-        require(!globalLock.isLocked(), "Locked");
-        deposits[msg.sender] += msg.value;
-        totalDeposits += msg.value;
+        // Uses global lock
+        require(!lock.isLocked(), "Reentrant");
+        balances[msg.sender] += msg.value;
+        totalDeposited += msg.value;
     }
 
-    /// @notice Checks-effects-interactions: update state BEFORE external call
     function withdraw(uint256 amount) external {
-        require(!globalLock.isLocked(), "Locked");
-        require(deposits[msg.sender] >= amount, "Insufficient");
+        require(!lock.isLocked(), "Reentrant");
 
-        // EFFECTS FIRST: update state before external call
-        deposits[msg.sender] -= amount;
-        totalDeposits -= amount;
+        require(balances[msg.sender] >= amount, "Insufficient");
 
-        // INTERACTION: external call after state is consistent
+        // Update state BEFORE external call (CEI pattern)
+        balances[msg.sender] -= amount;
+        totalDeposited -= amount;
+
         (bool sent, ) = msg.sender.call{value: amount}("");
-        require(sent, "Transfer failed");
+        require(sent, "Failed");
     }
 
-    function getUserDeposit(address user) external view returns (uint256) {
-        return deposits[user];
+    function getBalance(address user) external view returns (uint256) {
+        return balances[user];
     }
 }
 
-contract SecureBorrowingContract {
-    GlobalLock public globalLock;
-    SecureLendingPool public lendingPool;
+/// @notice SecureSwap using the same global lock
+contract SecureSwap {
+    GlobalReentrancyLock public lock;
+    SecureVault public vault;
+    IERC20 public token;
 
-    mapping(address => uint256) public borrowed;
-
-    constructor(address _lock, address _pool) {
-        globalLock = GlobalLock(_lock);
-        lendingPool = SecureLendingPool(_pool);
+    constructor(address _lock, address _vault, address _token) {
+        lock = GlobalReentrancyLock(_lock);
+        vault = SecureVault(payable(_vault));
+        token = IERC20(_token);
     }
 
-    /// @notice Checks the global lock to ensure no other protocol
-    /// is mid-execution when we read state.
-    function borrow(uint256 amount) external {
-        require(!globalLock.isLocked(), "Source protocol is mid-execution");
+    function borrowAgainstCollateral(uint256 tokenAmount) external {
+        // Same global lock prevents callback from vault.withdraw()
+        require(!lock.isLocked(), "Reentrant");
 
-        uint256 collateral = lendingPool.getUserDeposit(msg.sender);
-        uint256 maxBorrow = collateral / 2;
+        uint256 collateral = vault.getBalance(msg.sender);
+        uint256 required = tokenAmount * 1e18;
+        require(collateral >= required, "Insufficient collateral");
 
-        require(borrowed[msg.sender] + amount <= maxBorrow, "Exceeds limit");
-        borrowed[msg.sender] += amount;
-        // transfer tokens...
+        token.transfer(msg.sender, tokenAmount);
     }
+}
+
+interface IERC20 {
+    function transfer(address, uint256) external returns (bool);
 }
 ```
+
+### Secure Alternative: Checks-Effects-Interactions Strictly Applied
 
 ```solidity
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-/// @notice Approach 2: Strict checks-effects-interactions prevents the issue
-/// at the source. If LendingPool always updates state before external calls,
-/// downstream readers always see consistent state.
-contract StrictCEILendingPool {
-    mapping(address => uint256) public deposits;
-    uint256 public totalDeposits;
+/// @notice The simplest fix: update ALL shared state before ANY external call.
+contract StrictCEIVault {
+    mapping(address => uint256) public balances;
 
     function withdraw(uint256 amount) external {
-        require(deposits[msg.sender] >= amount, "Insufficient");
+        require(balances[msg.sender] >= amount, "Insufficient");
 
-        // ALL state changes BEFORE any external call
-        deposits[msg.sender] -= amount;
-        totalDeposits -= amount;
+        // Effects: update state BEFORE interaction
+        balances[msg.sender] -= amount;
 
-        // Now any contract reading our state during the callback
-        // sees the post-withdrawal values -- consistent!
+        // Interaction: external call AFTER state is finalized
+        // Now even if the callback reads balances, it sees the updated value.
         (bool sent, ) = msg.sender.call{value: amount}("");
-        require(sent, "Transfer failed");
-    }
-
-    function getUserDeposit(address user) external view returns (uint256) {
-        return deposits[user];
+        require(sent, "Failed");
     }
 }
 ```
 
 ## Preventative Techniques
 
-1. **Strict Checks-Effects-Interactions (CEI)**: The most fundamental defense. Always update ALL state variables before making ANY external call. This ensures that any contract reading your state during a callback sees consistent, post-update values.
+1. **Global reentrancy locks**: Use a single reentrancy lock shared across all contracts in a protocol suite. This prevents an attacker from re-entering Contract B via a callback from Contract A when both share state.
 
-2. **Global/shared reentrancy locks**: When multiple contracts in a protocol share state, use a single global lock that all contracts check. Curve Finance implemented this pattern after the Vyper reentrancy exploit.
+2. **Strict Checks-Effects-Interactions (CEI)**: Update ALL state (including state read by other contracts) BEFORE making any external call. This is the most fundamental defense and should be the default pattern.
 
-3. **Consumer-side lock checks**: Protocols that read state from external contracts should check whether the source is mid-execution (i.e., its reentrancy lock is engaged) before trusting the data.
+3. **Be cautious with callback-capable tokens**: ERC-777, ERC-1155, and any tokens with transfer hooks (including ERC-721's `safeTransferFrom`) can trigger callbacks. Treat every token transfer as a potential reentrancy vector.
 
-4. **Avoid ERC-777 and tokens with transfer hooks**: Where possible, use standard ERC-20 tokens without hooks. If you must support ERC-777 or ERC-1155 (which has receiver hooks), audit all callback paths.
+4. **Cross-protocol awareness**: If your protocol reads state from another protocol (e.g., for pricing), consider whether that state could be inconsistent during a callback. Check the source protocol's lock status or use time-delayed readings.
 
-5. **Protocol-level reentrancy analysis**: During audits, map the full call graph including cross-protocol interactions. Identify all points where external calls occur and what state is readable at those points.
+5. **Transient storage locks (EIP-1153)**: On chains supporting EIP-1153, transient storage provides gas-efficient global locks that automatically reset at the end of each transaction.
 
-6. **Transient storage locks (EIP-1153)**: With Solidity 0.8.24+, transient storage can be used for gas-efficient cross-contract reentrancy locks that automatically reset at the end of the transaction.
+6. **Audit the entire protocol graph**: Reentrancy audits should map all state dependencies across all contracts in the protocol, not just individual functions.
 
 ## Real-World Incidents
 
-- **Curve/Vyper Reentrancy (July 2023)**: A Vyper compiler bug caused reentrancy locks to malfunction in several Curve pools. The attacker exploited cross-function reentrancy within Curve pools, draining approximately $70M. While this was a compiler-level bug, it highlighted how reentrancy in composable DeFi can cascade.
-- **Fei Protocol / Rari Capital (April 2022)**: $80M was drained through cross-contract reentrancy. The attacker used reentrant calls across multiple Fei/Rari pool contracts that shared state but had independent reentrancy guards.
-- **Lendf.Me (April 2020)**: $25M exploited via ERC-777 reentrancy. The ERC-777 token hook allowed the attacker to re-enter the lending protocol during a token transfer, manipulating balances across functions.
+- **Curve/Vyper reentrancy (July 2023)**: Multiple Curve pools were exploited for ~$70M due to a reentrancy vulnerability in certain Vyper compiler versions. The attack exploited cross-function reentrancy within pool contracts where the reentrancy lock was incorrectly compiled.
+- **Fei Protocol / Rari (April 2022)**: Lost ~$80M through cross-contract reentrancy. The attacker exploited interactions between Fei's lending pools and a callback during token transfers.
+- **Sentiment Protocol (April 2023)**: ~$1M lost via cross-contract reentrancy through Balancer pool callbacks that manipulated the rate used by Sentiment's lending protocol.
+- **Lendf.Me (April 2020)**: Lost ~$25M through ERC-777 reentrancy, where the token's callback hook was used to re-enter the lending protocol during a supply operation.
 
 #
 
-- [OpenZeppelin: Reentrancy After Istanbul](https://blog.openzeppelin.com/reentrancy-after-istanbul/)
-- [Curve Vyper Reentrancy Post-Mortem](https://hackmd.io/@LlamaRisk/BJzSKHNjn)
+- [OpenZeppelin: Reentrancy Guard](https://docs.openzeppelin.com/contracts/4.x/api/security#ReentrancyGuard)
 - [Consensys: Cross-Contract Reentrancy](https://consensys.github.io/smart-contract-best-practices/attacks/reentrancy/)
-- [Trail of Bits: Not All Bugs Are Created Equal](https://blog.trailofbits.com/)
+- [Rekt News: Curve Finance](https://rekt.news/curve-vyper-rekt/)
+- [Rekt News: Fei/Rari](https://rekt.news/fei-rari-rekt/)
