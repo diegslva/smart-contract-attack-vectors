@@ -73,6 +73,21 @@ Feel free to submit a pull request, with anything from small fixes to docs or to
 - [Writes to Arbitrary Storage Locations](attack-vectors/Writes_to_Arbitrary_Storage_Locations.md)
 - [Wrong inheritance](attack-vectors/Wrong_inheritance.md)
 
+### Modern Attack Vectors (2022-2025)
+
+- [CREATE2 Redeployment Attack](attack-vectors/CREATE2_Redeployment_Attack.md)
+- [Cross-Chain Bridge Attacks](attack-vectors/Cross_Chain_Bridge_Attacks.md)
+- [Cross-Contract Reentrancy](attack-vectors/Cross_Contract_Reentrancy.md)
+- [ERC-4626 Inflation Attack](attack-vectors/ERC4626_Inflation_Attack.md)
+- [Governance Attacks](attack-vectors/Governance_Attacks.md)
+- [MEV and Advanced Frontrunning](attack-vectors/MEV_and_Advanced_Frontrunning.md)
+- [Permit and Approval Abuse (ERC-2612)](attack-vectors/Permit_and_Approval_Abuse.md)
+- [Phantom Function and Token Callback Exploits](attack-vectors/Phantom_Function_and_Token_Callback_Exploits.md)
+- [Read-Only Reentrancy](attack-vectors/Read_Only_Reentrancy.md)
+- [Returnbomb Attack](attack-vectors/Returnbomb_Attack.md)
+- [Storage Collision in Diamond Pattern (EIP-2535)](attack-vectors/Storage_Collision_in_Diamond_Pattern.md)
+- [Transient Storage Pitfalls (EIP-1153)](attack-vectors/Transient_Storage_Pitfalls.md)
+
 #
 
 ## [CTFs](tools-and-ctfs/CTFs.md)
